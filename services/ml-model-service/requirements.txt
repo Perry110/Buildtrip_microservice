@@ -1,0 +1,13 @@
+fastapi>=0.115.0,<1
+uvicorn[standard]>=0.32.0,<1
+pydantic>=2.9.0,<3
+pydantic-settings>=2.6.0,<3
+sqlalchemy>=2.0.36,<3
+psycopg[binary]>=3.2.0,<4
+redis>=5.0.0,<6
+aio-pika>=9.4.0,<10
+
+# Offline training scripts (scripts/export_behavior_logs.py, scripts/train_rerank_weights.py)
+pandas>=2.2.0,<3
+python-dotenv>=1.0.0,<2
+psycopg2-binary>=2.9.9,<3

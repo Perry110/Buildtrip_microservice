@@ -1,0 +1,16 @@
+{
+  "model_version": "rerank-bpr-v1",
+  "weights": {
+    "feat_bpr": 0.37563258777941566,
+    "feat_tag_sim": 0.29232586806413213,
+    "feat_dist": 0.21816756633363366,
+    "feat_pop": 0.11387397782281872
+  },
+  "feature_order": [
+    "feat_bpr",
+    "feat_tag_sim",
+    "feat_dist",
+    "feat_pop"
+  ],
+  "trained_rows": 30
+}

@@ -1,0 +1,228 @@
+# BuildTrip website_platform — full stack
+#
+# Project name → container names: buildtrip-<service>-1 (no global name clashes).
+#   cp .env.example .env
+#   docker compose up -d --build
+#   docker compose down --remove-orphans   # clean old website_* / buildtrip_* containers
+#
+# API: http://localhost:${BACKEND_PORT:-5002}/api/v1
+# ML:  http://localhost:${ML_SERVICE_PORT:-8001}/health
+# Rerank (frontend): POST http://localhost:${ML_SERVICE_PORT:-8001}/api/v1/recommend
+#
+# Platform DB: uses your machine Postgres (DBeaver localhost:5432) via PLATFORM_DB_* in .env.
+# Optional container DB: docker compose --profile bundled-db up -d postgres-platform
+
+name: buildtrip
+
+services:
+  postgres-platform:
+    profiles: [bundled-db]
+    image: postgis/postgis:16-3.4
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PLATFORM_DB_USERNAME}
+      POSTGRES_PASSWORD: ${PLATFORM_DB_PASSWORD}
+      POSTGRES_DB: ${PLATFORM_DB_DATABASE}
+    ports:
+      - '${PLATFORM_DB_PORT:-5432}:5432'
+    volumes:
+      - platform_postgres_data:/var/lib/postgresql/data
+      - ./services/backend2/src/core/database/migrations/platform:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${PLATFORM_DB_USERNAME} -d ${PLATFORM_DB_DATABASE}',
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postgres-ml:
+    image: postgis/postgis:16-3.4
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${ML_DB_USERNAME}
+      POSTGRES_PASSWORD: ${ML_DB_PASSWORD}
+      POSTGRES_DB: ${ML_DB_DATABASE}
+    ports:
+      - '${ML_DB_PORT:-5433}:5432'
+    volumes:
+      - ml_postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/ml-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${ML_DB_USERNAME} -d ${ML_DB_DATABASE}',
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - '${QUEUE_REDIS_PORT:-6379}:6379'
+    command: >
+      sh -c "if [ -n \"$QUEUE_REDIS_PASSWORD\" ];
+      then redis-server --requirepass \"$QUEUE_REDIS_PASSWORD\";
+      else redis-server; fi"
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:4.0-management-alpine
+    restart: unless-stopped
+    ports:
+      - '${RABBITMQ_PORT:-5672}:5672'
+      - '${RABBITMQ_MANAGEMENT_PORT:-15672}:15672'
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  backend2:
+    build:
+      context: ./services/backend2
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - '${BACKEND_PORT:-5002}:5002'
+    env_file:
+      - .env
+    environment:
+      # production → no TypeORM/Sequelize auto-sync (safe for existing DBeaver DB)
+      NODE_ENV: ${BACKEND_DOCKER_NODE_ENV:-production}
+      PORT: '5002'
+      API_PREFIX: ${API_PREFIX:-api/v1}
+      WEBSITE_PLATFORM_ROOT: /platform
+      JWT_SECRET: ${JWT_SECRET:-${JWT_ACCESS_SECRET}}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      EMAIL_VERIFY_URL: ${EMAIL_VERIFY_URL:-http://localhost:5002/api/v1/auth/verify-email}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      RESET_PASSWORD_URL: ${RESET_PASSWORD_URL:-http://localhost:5173/reset-password}
+      MAIL_HOST: ${MAIL_HOST:-smtp.gmail.com}
+      MAIL_PORT: ${MAIL_PORT:-587}
+      MAIL_SECURE: ${MAIL_SECURE:-false}
+      MAIL_USER: ${MAIL_USER}
+      MAIL_PASS: ${MAIL_PASS}
+      MAIL_FROM: ${MAIL_FROM:-BuildTrip <no-reply@localhost>}
+      # Same DB as DBeaver (host Postgres on PLATFORM_DB_PORT, default 5432)
+      DB_HOST: ${PLATFORM_DB_DOCKER_HOST:-host.docker.internal}
+      DB_PORT: ${PLATFORM_DB_PORT:-5432}
+      DB_USER: ${PLATFORM_DB_USERNAME:-postgres}
+      DB_PASSWORD: ${PLATFORM_DB_PASSWORD:-123}
+      DB_NAME: ${PLATFORM_DB_DATABASE:-recommendation_trip_db}
+      REDIS_HOST: redis
+      REDIS_PORT: '6379'
+      REDIS_PASSWORD: ${QUEUE_REDIS_PASSWORD:-}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: '5672'
+      RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-guest}
+      PLACE_ML_OUTBOX_RELAY_ENABLED: ${PLACE_ML_OUTBOX_RELAY_ENABLED:-true}
+      PLACE_ML_RABBITMQ_EXCHANGE: ${PLACE_ML_RABBITMQ_EXCHANGE:-place.events}
+      PLACE_ML_RABBITMQ_ROUTING_KEY: ${PLACE_ML_RABBITMQ_ROUTING_KEY:-place.projection.v1}
+      RUN_MIGRATIONS_ON_START: ${RUN_MIGRATIONS_ON_START:-true}
+      SEED_ON_START: ${SEED_ON_START:-true}
+      PLACE_CSV_PATH: ${PLACE_CSV_PATH:-dataset/placev2.csv}
+      CATEGORY_FOR_PLACES_CSV_PATH: ${CATEGORY_FOR_PLACES_CSV_PATH:-dataset/categories_for_places.csv}
+      TAG_CSV_PATH: ${TAG_CSV_PATH:-dataset/tag.csv}
+      DESTINATION_CSV_PATH: ${DESTINATION_CSV_PATH:-dataset/destination.csv}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    volumes:
+      - ./dataset:/platform/dataset:ro
+    depends_on:
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('http').get('http://127.0.0.1:5002/api-docs',(r)=>process.exit(r.statusCode>=200&&r.statusCode<400?0:1)).on('error',()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  ml-model-service:
+    build:
+      context: ./services/ml-model-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - '${ML_SERVICE_PORT:-8001}:8001'
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: '8001'
+      DEBUG: 'false'
+      ML_DB_HOST: postgres-ml
+      ML_DB_PORT: '5432'
+      ML_DB_USERNAME: ${ML_DB_USERNAME}
+      ML_DB_PASSWORD: ${ML_DB_PASSWORD}
+      ML_DB_DATABASE: ${ML_DB_DATABASE}
+      ML_SEED_ON_START: ${ML_SEED_ON_START:-true}
+      PLACE_CSV_PATH: ${PLACE_CSV_PATH:-dataset/placev2.csv}
+      CATEGORY_FOR_PLACES_CSV_PATH: ${CATEGORY_FOR_PLACES_CSV_PATH:-dataset/categories_for_places.csv}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: '5672'
+      RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-guest}
+      PLACE_ML_RABBITMQ_EXCHANGE: ${PLACE_ML_RABBITMQ_EXCHANGE:-place.events}
+      PLACE_ML_RABBITMQ_ROUTING_KEY: ${PLACE_ML_RABBITMQ_ROUTING_KEY:-place.projection.v1}
+      PLACE_PROJECTION_CONSUMER_ENABLED: ${PLACE_PROJECTION_CONSUMER_ENABLED:-true}
+      ML_PROJECTION_SPATIAL_MODE: ${ML_PROJECTION_SPATIAL_MODE:-postgis}
+      ML_INFERENCE_CACHE_ENABLED: ${ML_INFERENCE_CACHE_ENABLED:-true}
+      ML_INFERENCE_REDIS_HOST: redis
+      ML_INFERENCE_REDIS_PORT: '6379'
+      ML_INFERENCE_REDIS_PASSWORD: ${QUEUE_REDIS_PASSWORD:-}
+      ML_INFERENCE_CACHE_TTL_SECONDS: ${ML_INFERENCE_CACHE_TTL_SECONDS:-900}
+    volumes:
+      - ./dataset:/app/dataset:ro
+    depends_on:
+      postgres-ml:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  platform_postgres_data:
+    driver: local
+  ml_postgres_data:
+    driver: local
+  rabbitmq_data:
+    driver: local

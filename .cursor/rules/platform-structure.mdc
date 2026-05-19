@@ -1,0 +1,306 @@
+---
+description: Monorepo backend structure, DDD conventions, Docker, and ML contract for recommendation_trip_platform
+alwaysApply: true
+globs:
+  - platform/**
+  - recommendation_trip_platform/**
+  - services/platform/**
+  - services/ml-model-service/**
+---
+
+# Recommendation Trip Platform — Cursor Rules (Structure & Conventions)
+
+Apply when editing `recommendation_trip_platform/` (Nest **platform**, Python **ml-model-service**, Compose, dataset).
+
+Related frontend rules live in `recommendation_trip_web/.cursor/rules/`.
+
+---
+
+## 1. Repository layout
+
+```text
+recommendation_trip_platform/
+├── docker-compose.yml          # postgres-platform, postgres-ml, redis, rabbitmq, platform, ml-model-service
+├── .env / .env.example         # shared env for Compose + platform (root)
+├── dataset/                    # CSV seeds (mounted into containers as /app/dataset)
+├── docker/postgres/ml-init/  # ML DB projection SQL on first boot
+└── services/
+    ├── platform/               # NestJS API (port 3000, prefix api/v1)
+    └── ml-model-service/       # FastAPI itinerary recommendations (port 8001)
+```
+
+**Do not** put business logic in `dataset/` or root `dist/` (build artifacts are per-service under `services/*/dist`).
+
+---
+
+## 2. Docker Compose services
+
+| Service key | Container | Role |
+|-------------|-----------|------|
+| `postgres-platform` | — | Platform TypeORM DB |
+| `postgres-ml` | — | ML projection / candidates DB |
+| `redis` | — | Bull queues (platform) |
+| `rabbitmq` | — | Place ML outbox → projection events |
+| `platform` | `platform_service` | Nest API — build context `./services/platform` |
+| `ml-model-service` | `ml_model_service` | FastAPI — build context `./services/ml-model-service` |
+
+**Platform container env overrides:** `PLATFORM_DB_HOST=postgres-platform`, `QUEUE_REDIS_HOST=redis` (never `localhost` inside container). Root `.env` is loaded via `env_file: .env`.
+
+**Rebuild examples:**
+
+```bash
+cd recommendation_trip_platform
+docker compose up -d --build --force-recreate platform
+docker compose up -d --build --force-recreate ml-model-service
+```
+
+---
+
+## 3. Environment variables (groups)
+
+Defined in root `.env.example`:
+
+- **App:** `NODE_ENV`, `PORT`, `API_PREFIX`, `SEED_ON_START`
+- **Platform DB:** `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USERNAME`, `PLATFORM_DB_PASSWORD`, `PLATFORM_DB_DATABASE`, `PLATFORM_DB_LOGGING`
+- **ML DB:** `ML_DB_*`, `ML_SEED_ON_START`
+- **JWT:** `JWT_ACCESS_SECRET`, `JWT_ACCESS_EXPIRES_IN`, `JWT_REFRESH_SECRET`, `JWT_REFRESH_EXPIRES_IN`, `DEFAULT_USER_ROLE_CODE`
+- **CSV seeds:** `PLACE_CSV_PATH`, `DESTINATION_CSV_PATH`, `CATEGORY_FOR_PLACES_CSV_PATH` (host paths vs `/app/dataset/...` in Docker)
+- **Queue:** `QUEUE_REDIS_HOST`, `QUEUE_REDIS_PORT`, `QUEUE_REDIS_PASSWORD`
+- **RabbitMQ / outbox:** `RABBITMQ_*`, `PLACE_ML_OUTBOX_*`, `PLACE_ML_RABBITMQ_*`
+- **ML HTTP:** `ML_SERVICE_PORT`, `ML_INFERENCE_CACHE_*`, `ML_PROJECTION_SPATIAL_MODE`
+- **Mail:** `MAIL_*`, `EMAIL_VERIFY_*`
+
+Nest reads `.env` from **repo root** when run via Compose; local `npm run start:dev` in `services/platform` should use same vars (copy/symlink or set in shell).
+
+---
+
+## 4. Platform service (`services/platform`)
+
+### 4.1 Tech stack
+
+- NestJS 11, TypeORM, PostgreSQL, Bull + Redis, RabbitMQ (amqplib), Passport JWT, Swagger
+- ESM imports use **`.js` extension** in TypeScript source (NodeNext)
+- Compiled output: `services/platform/dist/` — entry `dist/main.js`
+
+### 4.2 `src/` layout
+
+```text
+src/
+├── main.ts                 # bootstrap, CORS, global pipes/filters/interceptors, Swagger
+├── app.module.ts           # root module
+├── app.controller.ts
+├── core/
+│   ├── auth/               # login, refresh, register, JWT strategy
+│   ├── config/             # database, token, queue, email, rabbitmq namespaces
+│   ├── database/           # TypeORM module, migrations/, seeds/, typeorm.datasource.cjs
+│   ├── filters/            # global-exception.filter
+│   ├── guards/             # jwt-auth, role, permission
+│   └── interceptors/       # logging, transform (API envelope)
+└── modules/
+    ├── trip/               # DDD: commands/queries + ports (reference module)
+    ├── place/              # catalog | management | reviews | messaging
+    ├── user/
+    ├── notification/
+    └── permission/
+```
+
+### 4.3 Cross-cutting rules
+
+1. **Controllers** live under `presentation/controllers/` (trip) or `controllers/` (older modules) — thin: validate DTO → call handler/service → map response.
+2. **DTOs** use `class-validator` + Swagger decorators; time fields for trip items: `HH:mm` regex.
+3. **Global API prefix:** `API_PREFIX` default `api/v1`.
+4. **Errors:** domain errors extend trip-domain pattern; HTTP mapping via `HttpExceptionFilter`.
+5. **Auth:** `@CurrentUser()` JWT payload; guards on routes explicitly.
+6. **Migrations:** `npm run migration:run` (builds then TypeORM CLI with `typeorm.datasource.cjs`). New migration: `migration:create` under `src/core/database/migrations/`.
+7. **Seeds:** `src/core/database/seeds/` — `npm run seed` or `seed:docker` for container.
+
+### 4.4 npm scripts (platform)
+
+| Script | Purpose |
+|--------|---------|
+| `start:dev` | Dev watch |
+| `build` | `nest build` → `dist/` |
+| `start:prod` | `node dist/main` |
+| `migration:run` / `revert` / `show` | TypeORM |
+| `seed` / `seed:docker` | DB seeders |
+
+---
+
+## 5. Trip module — DDD reference (`modules/trip`)
+
+**Use this layout for new bounded contexts** (prefer over ad-hoc `application/services/`).
+
+```text
+modules/trip/
+├── trip.module.ts
+├── trip.di-tokens.ts              # Symbol tokens for ports
+├── domain/
+│   ├── aggregates/trip.aggregate.ts
+│   ├── entities/
+│   ├── value-objects/             # e.g. time-slot.vo.ts
+│   ├── enums/
+│   ├── events/
+│   ├── services/                  # pure domain services (builders)
+│   ├── read-models/
+│   └── errors/
+├── application/
+│   ├── ports/                     # *.port.ts interfaces
+│   ├── commands/handles/          # *Command + abstract *Handler
+│   ├── commands/impls/            # *.handler.impl.ts
+│   ├── queries/handles/           # *Query + abstract *Handler
+│   └── queries/impls/
+├── infrastructure/
+│   ├── persistence/typeorm/       # ORM entities, repository
+│   ├── persistence/mappers/
+│   ├── acl/                       # anti-corruption adapters
+│   └── events/
+└── presentation/
+    ├── controllers/
+    └── dtos/
+```
+
+### Naming conventions
+
+| Kind | Pattern | Example |
+|------|---------|---------|
+| Write use case | `{Verb}{Noun}Command` + `{Verb}{Noun}Handler` | `AddTripItemCommand`, `AddTripItemHandler` |
+| Write impl | `{name}.handler.impl.ts` | `add-trip-item.handler.impl.ts` |
+| Read use case | `{Verb}{Noun}Query` + `{Verb}{Noun}Handler` | `GetTripDetailQuery` |
+| Read impl | `{name}.handler.impl.ts` | `get-trip-detail.handler.impl.ts` |
+| Port | `{Name}Port` in `*.port.ts` | `TripRepositoryPort` |
+| DI token | `TRIP_*` in `trip.di-tokens.ts` | `TRIP_REPOSITORY` |
+| Domain error | `*Error` extends domain base | `TripItemTimeOverlapError` |
+
+### Trip domain rules (enforce in aggregate)
+
+- **Time overlap:** same `tripDayId` — intervals overlap if `startA < endB && startB < endA` (touching endpoints OK).
+- **Invalid slot:** `startTime >= endTime` → `InvalidTimeSlotError`.
+- **Route overview:** snapshot via `TripRouteOverviewBuilder`; persist through repository port; rebuild command separate from item mutations.
+
+### Controller → handler wiring
+
+- Inject abstract handler class; `module` binds `provide: XHandler, useClass: XHandlerImpl`.
+- Do **not** inject `*HandlerImpl` in controllers.
+
+---
+
+## 6. Place module (`modules/place`)
+
+Subdomains with own modules:
+
+| Subfolder | Responsibility |
+|-----------|----------------|
+| `catalog/` | Public place search, ratings snapshot, nearby |
+| `management/` | Admin/partner/user place CRUD, registration, use-cases |
+| `reviews/` | Reviews + Bull event publisher |
+| `messaging/` | ML outbox relay → RabbitMQ |
+| `shared/events/` | shared event types |
+
+**Pattern:** management uses `application/use-cases/*.use-case.ts` + ports (legacy style). **New trip-like features** use command/query handlers; extending place prefer existing subdomain style unless refactoring.
+
+---
+
+## 7. Other Nest modules
+
+- **`modules/user`:** accounts, profiles, `users.service` + TypeORM entities.
+- **`modules/notification`:** in-app notifications + email queue (Bull processor).
+- **`modules/permission`:** roles, permissions, user-role assignment.
+
+---
+
+## 8. ML model service (`services/ml-model-service`)
+
+```text
+app/
+├── main.py
+├── api/v1/itinerary_router.py     # POST /api/v1/itinerary/recommendations
+├── schemas/
+│   ├── itinerary_req.py           # contract below
+│   └── itinerary_res.py
+├── services/recommendation_service.py
+├── infra/                         # redis cache, projection_candidates, rabbitmq consumer
+├── messaging/                     # place projection consumers
+└── ml_core/                       # ranking_model (mock), preprocessor
+```
+
+### Itinerary API contract (§5)
+
+```json
+{
+  "user_context": { "user_id": "..." },
+  "trip_context": {
+    "region_id": "<destinationId>",
+    "current_time": "<ISO8601>"
+  },
+  "day_context": {
+    "day_id": "<tripDayUuid>",
+    "last_location": { "latitude": 0.0, "longitude": 0.0 },
+    "draft_route_ids": ["<placeUuid>", "..."]
+  },
+  "constraints": {
+    "radius_km": 10,
+    "top_k": 10,
+    "category_filter": []
+  }
+}
+```
+
+- **Ranking** uses `day_context.last_location` and excludes `day_context.draft_route_ids`.
+- **Cache key** (`ml:itinerary:v2`): includes `day_id`, rounded lat/lon, sorted draft ids, filters.
+- Frontend calls ML directly via `VITE_RERANK_API_BASE_URL` (not through Nest).
+
+---
+
+## 9. Integration: platform ↔ ML
+
+- Platform publishes place events → RabbitMQ → ML projection tables (`postgres-ml`).
+- Trip **route overview** is platform-only (JSON snapshot on trip); geo ranking is ML + frontend.
+- CORS on ML service must allow browser origin in dev.
+
+---
+
+## 10. Code style & PR discipline
+
+1. **Minimal diffs** — no drive-by refactors unrelated to the task.
+2. **No new `application/services/` in trip module** — use commands/queries + ports.
+3. **No secrets in git** — `.env` is ignored; update `.env.example` when adding vars.
+4. **Import paths** — use `.js` suffix in platform TypeScript imports.
+5. **Tests** — `*.spec.ts` next to source or under `test/`; e2e `test/jest-e2e.json`.
+6. **CSV paths** — document host vs Docker `/app/dataset/...` in comments when touching seeds.
+
+---
+
+## 11. Adding a new Nest service (clone platform)
+
+```text
+services/<name>/
+├── Dockerfile              # multi-stage: deps → build → node dist/main.js
+├── package.json
+├── nest-cli.json
+├── tsconfig.json
+└── src/...
+```
+
+Register in root `docker-compose.yml` with unique `ports` and `container_name`. Copy `core/` patterns from platform as needed.
+
+---
+
+## 12. Quick file index (trip HTTP)
+
+| Concern | Path |
+|---------|------|
+| Trip REST | `modules/trip/presentation/controllers/trip.controller.ts` |
+| Route overview query | `application/queries/impls/get-trip-route-overview.handler.impl.ts` |
+| Route overview rebuild | `application/commands/impls/rebuild-trip-route-overview.handler.impl.ts` |
+| Add item / overlap | `domain/aggregates/trip.aggregate.ts`, `domain/value-objects/time-slot.vo.ts` |
+| Auth | `core/auth/auth.service.ts` |
+
+---
+
+## 13. Anti-patterns (avoid)
+
+- Calling ML itinerary API with `trip_context.last_location` / `draft_route_ids` (moved to **`day_context`**).
+- `QUEUE_REDIS_HOST=localhost` inside `platform` Docker container.
+- Putting business rules only in controllers or TypeORM repositories (belongs in **domain aggregate** for trip).
+- Creating empty `application/services/` layers in trip module.
+- Committing `dist/`, `node_modules/`, or `.env`.
