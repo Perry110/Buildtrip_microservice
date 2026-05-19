@@ -38,13 +38,16 @@ coverage/
 !.vscode/launch.json
 !.vscode/extensions.json
 
-# dotenv environment variable files
+# Environment — ignore secrets only; commit *.env.example templates
 .env
 .env.backend2
 .env.development.local
 .env.test.local
 .env.production.local
 .env.local
+.env.*
+!.env.example
+!**/.env.example
 
 # temp directory
 .temp
@@ -63,14 +66,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 .cursor/*
 !.cursor/rules/
 !.cursor/rules/**
-
-# Environment variables
-.env
-.env.backend2
-.env.development.local
-.env.test.local
-.env.production.local
-.env.local
 
 # Documentation
 docs.md
